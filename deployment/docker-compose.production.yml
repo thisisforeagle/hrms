@@ -1,0 +1,154 @@
+version: "3.8"
+
+# Production-ready Docker Compose for HRMS
+# Usage: docker-compose -f docker-compose.production.yml up -d
+
+services:
+  # MariaDB Database
+  mariadb:
+    image: mariadb:10.8
+    container_name: hrms-mariadb
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+      MYSQL_DATABASE: frappe
+      MYSQL_USER: frappe
+      MYSQL_PASSWORD: ${MARIADB_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --max-connections=100
+      - --innodb-buffer-pool-size=1G
+      - --query-cache-size=32M
+      - --query-cache-type=1
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    networks:
+      - hrms-network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MARIADB_ROOT_PASSWORD}"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: hrms-redis
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    networks:
+      - hrms-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Frappe Backend
+  frappe:
+    image: frappe/erpnext:v16
+    container_name: hrms-frappe
+    restart: unless-stopped
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      REDIS_CACHE: redis://redis:6379/0
+      REDIS_QUEUE: redis://redis:6379/1
+      REDIS_SOCKETIO: redis://redis:6379/2
+      SOCKETIO_PORT: 9000
+      AUTO_MIGRATE: 1
+    volumes:
+      - frappe-sites:/home/frappe/frappe-bench/sites
+      - frappe-logs:/home/frappe/frappe-bench/logs
+    networks:
+      - hrms-network
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"  # Web server
+      - "9000:9000"  # Socket.io
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: hrms-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - frappe-sites:/var/www/html:ro
+      - ssl-certs:/etc/nginx/ssl:ro
+    networks:
+      - hrms-network
+    depends_on:
+      - frappe
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/api/method/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Frappe Scheduler (Background Jobs)
+  frappe-scheduler:
+    image: frappe/erpnext:v16
+    container_name: hrms-scheduler
+    restart: unless-stopped
+    command: bench schedule
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      REDIS_CACHE: redis://redis:6379/0
+      REDIS_QUEUE: redis://redis:6379/1
+    volumes:
+      - frappe-sites:/home/frappe/frappe-bench/sites
+      - frappe-logs:/home/frappe/frappe-bench/logs
+    networks:
+      - hrms-network
+    depends_on:
+      - mariadb
+      - redis
+
+  # Frappe Worker (Long-running tasks)
+  frappe-worker:
+    image: frappe/erpnext:v16
+    container_name: hrms-worker
+    restart: unless-stopped
+    command: bench worker
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      REDIS_CACHE: redis://redis:6379/0
+      REDIS_QUEUE: redis://redis:6379/1
+    volumes:
+      - frappe-sites:/home/frappe/frappe-bench/sites
+      - frappe-logs:/home/frappe/frappe-bench/logs
+    networks:
+      - hrms-network
+    depends_on:
+      - mariadb
+      - redis
+
+networks:
+  hrms-network:
+    driver: bridge
+
+volumes:
+  mariadb-data:
+    driver: local
+  redis-data:
+    driver: local
+  frappe-sites:
+    driver: local
+  frappe-logs:
+    driver: local
+  ssl-certs:
+    driver: local
